@@ -23,6 +23,7 @@
   [![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
   [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
   [![Tests](https://github.com/QWED-AI/qwed-legal/actions/workflows/ci.yml/badge.svg)](https://github.com/QWED-AI/qwed-legal/actions)
+  [![QWED Security](https://img.shields.io/badge/GitHub_Marketplace-QWED_Security_%E2%9C%93-2ea44f?style=flat&logo=github&logoColor=white)](https://github.com/marketplace/qwed-security)
 </div>
 
 ---
@@ -139,6 +140,8 @@ print(result.verified)
 print(result.computed_deadline)
 print(result.message)
 ```
+
+`DeadlineGuard` computes from the signing date only when the term is bare-relative (`"30 days"`, `"30 business days"`) or explicitly anchored to signing/execution (`"30 days from signing"`). Terms anchored to another event (`"30 days after closing"`) or measured backward (`"30 days before signing"`) return `UNVERIFIABLE`, because the reference date cannot be derived from the inputs.
 
 ### Verify a liability cap calculation
 
@@ -341,9 +344,10 @@ console.log(deadlineResult.verified);
 
 const jurisdiction = new JurisdictionVerifier();
 const jResult = await jurisdiction.verifyChoiceOfLaw(
-  ["US", "UK"],
-  "Delaware",
-  "London",
+  ["FR", "IT"],
+  "Germany",
+  undefined,
+  "services" // optional: declared type verifies, goods warns CISG, omitted warns partial coverage
 );
 console.log(jResult.conflicts);
 

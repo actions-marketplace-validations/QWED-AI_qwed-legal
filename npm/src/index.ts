@@ -109,6 +109,19 @@ export interface JurisdictionResult {
     warnings: string[];
     governing_law?: string;
     forum?: string;
+    /**
+     * Contract type as supplied by the caller (null when omitted).
+     * Echoed for convenience — classification comes from
+     * `contractClassification`, read off the verification trace.
+     */
+    contractType?: string | null;
+    /**
+     * Guard-side classification: "goods" | "declared_non_goods" |
+     * "unclassified" (null when the trace carries none). Distinguishes
+     * "warned as goods" from "warned as unclassified" without parsing
+     * messages.
+     */
+    contractClassification?: string | null;
     message: string;
     verification_trace: VerificationStep[];
 }
@@ -196,6 +209,9 @@ async function runPythonScript<T>(script: string, pythonPath: string = 'python')
 // DeadlineVerifier
 // ============================================================================
 
+/** Minimum Python qwed_legal release DeadlineVerifier will run against (Python tuple literal). */
+const MIN_DEADLINE_ENGINE_VERSION = '(0, 5, 1)';
+
 /** Verify deadline calculations in contracts. */
 export class DeadlineVerifier {
     private pythonPath: string;
@@ -211,6 +227,19 @@ export class DeadlineVerifier {
         country: string = 'US'
     ): Promise<DeadlineResult> {
         const script = `
+import re
+import qwed_legal
+
+# The npm wrapper runs whichever qwed_legal is importable, so an npm-only
+# upgrade can leave an older engine in place. Refuse (fail closed) on any
+# qwed_legal release without the 0.5.1 deadline-anchoring fix.
+_installed = tuple(int(p) for p in re.findall(r"\\d+", qwed_legal.__version__)[:3])
+if _installed < ${MIN_DEADLINE_ENGINE_VERSION}:
+    raise RuntimeError(
+        "qwed-legal " + qwed_legal.__version__ + " is too old for DeadlineVerifier; "
+        "install qwed-legal>=0.5.1"
+    )
+
 from qwed_legal import DeadlineGuard, trace_to_dict
 import json
 
@@ -381,16 +410,26 @@ export class JurisdictionVerifier {
     async verifyChoiceOfLaw(
         partiesCountries: string[],
         governingLaw: string,
-        forum?: string
+        forum?: string,
+        contractType?: string
     ): Promise<JurisdictionResult> {
         const partiesJson = JSON.stringify(partiesCountries);
         const forumArg = forum ? `"${escapePythonString(forum)}"` : 'None';
+        // Keyword argument: position 4 is forum_selection, not contract_type.
+        // Nullish check: plain-JS callers can pass null, which must mean
+        // None like undefined. JSON.stringify (not escapePythonString):
+        // its double-quoted output is a valid Python literal that also
+        // escapes NUL and other control characters escapePythonString
+        // leaves through (a raw NUL breaks the Python invocation).
+        // Other wrappers keep their existing escaping (see #74).
+        const contractArg =
+            contractType != null ? JSON.stringify(contractType) : 'None';
         const script = `
 from qwed_legal import JurisdictionGuard, trace_to_dict
 import json
 
 guard = JurisdictionGuard()
-result = guard.verify_choice_of_law(${partiesJson}, "${escapePythonString(governingLaw)}", ${forumArg})
+result = guard.verify_choice_of_law(${partiesJson}, "${escapePythonString(governingLaw)}", ${forumArg}, contract_type=${contractArg})
 
 print(json.dumps({
     "verified": result.verified,
@@ -402,7 +441,26 @@ print(json.dumps({
     "verification_trace": trace_to_dict(result.verification_trace)
 }))
 `;
-        return runPythonScript<JurisdictionResult>(script, this.pythonPath);
+        const result = await runPythonScript<JurisdictionResult>(script, this.pythonPath);
+        result.contractType = contractType ?? null;
+        result.contractClassification = JurisdictionVerifier.classificationOf(result);
+        return result;
+    }
+
+    /**
+     * Guard-side contract classification scraped from the trace
+     * ("goods" | "declared_non_goods" | "unclassified"), or null when the
+     * trace carries none. Every return path records it in its inputs.
+     */
+    static classificationOf(result: JurisdictionResult): string | null {
+        for (const step of result.verification_trace ?? []) {
+            const classification = (step.inputs as Record<string, unknown>)
+                ?.contract_classification;
+            if (typeof classification === 'string') {
+                return classification;
+            }
+        }
+        return null;
     }
 
     async checkConvention(

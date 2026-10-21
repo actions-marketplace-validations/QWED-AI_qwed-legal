@@ -12,6 +12,8 @@ import re
 import hashlib
 from typing import Dict, Any, List, Optional
 from dataclasses import dataclass
+
+from qwed_legal.diagnostics import LegalDiagnosticResult
 from datetime import datetime, timezone
 
 
@@ -47,7 +49,17 @@ class ProvenanceGuard:
     3. **Timestamp Validity** — ISO-8601 format, not in the future
     4. **Disclosure Compliance** — content includes an AI-generation disclosure
     5. **Model Allowlist** — model_id is in the approved list
-    6. **Human Review** — content has been reviewed by a human
+    6. **Human Review (DECLARED)** — provenance declares human_reviewed=True
+
+    Trust model (issue #42): every provenance field — including
+    ``content_hash``, ``model_id``, ``human_reviewed`` and ``reviewer_id``
+    — is **caller-supplied and self-declared**. This guard validates the
+    internal consistency of that declaration (hash ↔ content, timestamp
+    format, disclosure text, allowlist membership); it can NOT verify
+    that a human review actually happened or that the model ID is
+    truthful. Every result carries ``assurance: "SELF_DECLARED"``.
+    External assurance requires out-of-band reviewer signatures, which
+    this guard does not accept.
 
     All checks are fully deterministic.
     """
@@ -101,7 +113,11 @@ class ProvenanceGuard:
 
         Returns:
             Dict with 'verified', 'checks_passed', 'checks_failed',
-            'risk', and 'message' keys.
+            'risk', 'message', and 'assurance' keys. ``assurance`` is
+            always ``"SELF_DECLARED"``: all provenance metadata is
+            caller-supplied, so a passing result attests internal
+            consistency of the declaration, not external assurance
+            (issue #42).
         """
         if not isinstance(content, str) or not content.strip():
             return self._result(
@@ -192,6 +208,47 @@ class ProvenanceGuard:
             reviewer_id=reviewer_id,
         )
 
+    def to_diagnostic(self, result: Dict[str, Any]) -> LegalDiagnosticResult:
+        """Convert a verify_provenance() result dict to the 3-layer
+        LegalDiagnosticResult (issue #40).
+
+        Status mapping: a passing provenance check is NEVER VERIFIED —
+        every field is caller-supplied (assurance: SELF_DECLARED), so a
+        pass attests internal consistency only (UNVERIFIABLE). BLOCKED is
+        returned only for CONTENT_TAMPERED and UNAUTHORIZED_MODEL;
+        INCOMPLETE_PROVENANCE, MISSING_DISCLOSURE, and INVALID_TIMESTAMP
+        are UNVERIFIABLE.
+        """
+        verified = result.get("verified", False)
+        risk = result.get("risk", "")
+        developer_fields = {
+            "assurance": result.get("assurance", "SELF_DECLARED"),
+            "checks_passed": result.get("checks_passed", []),
+            "checks_failed": result.get("checks_failed", []),
+            "risk": risk,
+        }
+        if verified:
+            return LegalDiagnosticResult.unverifiable(
+                agent_message=(
+                    result.get("message", "Provenance consistency verified.")
+                    + " Self-declared provenance is non-authoritative."
+                ),
+                developer_fields=developer_fields,
+            )
+        # Failure-type mapping (PR #48 review, Sentry): deterministic
+        # tamper/policy rejections are BLOCKED; input-format and
+        # requirement failures (INVALID_PROVENANCE, INCOMPLETE_PROVENANCE,
+        # MISSING_DISCLOSURE, INVALID_TIMESTAMP) are UNVERIFIABLE.
+        if risk in ("CONTENT_TAMPERED", "UNAUTHORIZED_MODEL"):
+            return LegalDiagnosticResult.blocked(
+                agent_message=result.get("message", "Provenance verification failed."),
+                developer_fields=developer_fields,
+            )
+        return LegalDiagnosticResult.unverifiable(
+            agent_message=result.get("message", "Provenance verification failed."),
+            developer_fields=developer_fields,
+        )
+
     # ---- Private check methods ----
 
     def _check_metadata(
@@ -202,10 +259,13 @@ class ProvenanceGuard:
         if missing:
             failed.append("metadata_completeness")
         else:
-            # Also check for empty values
+            # Strict non-empty strings only (#62): str() coercion counts
+            # None/0/False/[] as present ("None"/"0"/"False"/"[]"), so the
+            # gate passed them while every content check silently skipped.
             empty = [
                 k for k in self.REQUIRED_METADATA_FIELDS
-                if not str(provenance.get(k, "")).strip()
+                if not isinstance(provenance.get(k), str)
+                or not provenance.get(k).strip()
             ]
             if empty:
                 failed.append("metadata_completeness")
@@ -218,8 +278,18 @@ class ProvenanceGuard:
         passed: List[str], failed: List[str],
     ) -> None:
         stored_hash = provenance.get("content_hash", "")
-        if not stored_hash:
-            # Hash will be caught by metadata_completeness check
+        # Same non-empty-string predicate as the metadata gate (#62 review):
+        # a truthy-but-invalid hash (e.g. int 1, " ") must skip, not fail
+        # hash_integrity — recording a tamper finding against an unparseable
+        # value would flip risk to CONTENT_TAMPERED (BLOCKED) on input we
+        # never actually compared.
+        if not isinstance(stored_hash, str) or not stored_hash.strip():
+            # Explicit skip, never silence (#62): a missing hash is already
+            # caught by metadata_completeness, but the skip must be recorded
+            # so it can never read as passed. Distinct token (not
+            # "hash_integrity") so risk classification keeps
+            # INCOMPLETE_PROVENANCE instead of CONTENT_TAMPERED.
+            failed.append("hash_integrity_skipped")
             return
         expected = hashlib.sha256(content.encode("utf-8")).hexdigest()
         if stored_hash != expected:
@@ -233,8 +303,15 @@ class ProvenanceGuard:
         passed: List[str], failed: List[str],
     ) -> None:
         ts = provenance.get("generation_timestamp", "")
-        if not ts:
-            return  # Caught by metadata_completeness
+        # Same predicate as the metadata gate (#62 review, Sentry): a
+        # truthy-but-invalid timestamp (e.g. int 1, " ") must skip, not
+        # record timestamp_valid against a value never parsed. Risk
+        # currently stays INCOMPLETE_PROVENANCE only because metadata
+        # sorts first in _classify_risk — the record itself must still
+        # be honest and uniform with the sibling skip tokens.
+        if not isinstance(ts, str) or not ts.strip():
+            failed.append("timestamp_valid_skipped")
+            return
         try:
             parsed = datetime.fromisoformat(str(ts))
             # Reject timestamps in the future
@@ -264,8 +341,15 @@ class ProvenanceGuard:
         passed: List[str], failed: List[str],
     ) -> None:
         model_id = provenance.get("model_id", "")
-        if not model_id:
-            return  # Caught by metadata_completeness
+        # Same predicate as the metadata gate (#62 review): a truthy-but-
+        # invalid model id must skip the allowlist lookup, not record a
+        # model_allowed pass/fail against an unparseable value.
+        if not isinstance(model_id, str) or not model_id.strip():
+            # Explicit skip, never silence (#62) — see hash_integrity_skipped.
+            # Distinct token (not "model_allowed") so a missing model keeps
+            # INCOMPLETE_PROVENANCE instead of UNAUTHORIZED_MODEL.
+            failed.append("model_allowed_skipped")
+            return
         if model_id not in self.allowed_models:
             failed.append("model_allowed")
         else:
@@ -276,10 +360,20 @@ class ProvenanceGuard:
         provenance: Dict[str, Any],
         passed: List[str], failed: List[str],
     ) -> None:
-        if not provenance.get("human_reviewed", False):
-            failed.append("human_review")
+        # Named "declared" deliberately: human_reviewed is a caller-
+        # supplied flag this guard cannot verify externally (#42).
+        # Strict boolean: truthy non-Boolean values ("false") must not
+        # pass (PR #45 review).
+        # The legacy "human_review" token is emitted alongside during a
+        # deprecation window so callers inspecting checks_passed /
+        # checks_failed keep working (PR #45 review, Greptile).
+        reviewed = provenance.get("human_reviewed")
+        if reviewed is not True:
+            failed.append("human_review_declared")
+            failed.append("human_review")  # DEPRECATED legacy token
         else:
-            passed.append("human_review")
+            passed.append("human_review_declared")
+            passed.append("human_review")  # DEPRECATED legacy token
 
     # ---- Helpers ----
 
@@ -297,7 +391,7 @@ class ProvenanceGuard:
             return "MISSING_DISCLOSURE"
         if "model_allowed" in failed_checks:
             return "UNAUTHORIZED_MODEL"
-        if "human_review" in failed_checks:
+        if "human_review_declared" in failed_checks:
             return "UNREVIEWED_CONTENT"
         if "timestamp_valid" in failed_checks:
             return "INVALID_TIMESTAMP"
@@ -317,4 +411,7 @@ class ProvenanceGuard:
             "message": message,
             "checks_passed": checks_passed or [],
             "checks_failed": checks_failed or [],
+            # All provenance metadata is caller-supplied (#42) — a passing
+            # result is self-declaration consistency, never external proof.
+            "assurance": "SELF_DECLARED",
         }

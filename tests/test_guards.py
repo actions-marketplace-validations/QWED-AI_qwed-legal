@@ -194,14 +194,38 @@ class TestClauseGuard:
         assert len(result.conflicts) >= 1
 
     def test_single_clause(self):
-        """Test single clause (no conflict possible)."""
+        """A single clause is insufficient input (#67 comment) — no pair
+        to compare, so consistency cannot be established."""
         guard = ClauseGuard()
         result = guard.check_consistency(
             [
                 "Payment due within 30 days",
             ]
         )
-        assert result.consistent is True
+        assert result.consistent is False
+        assert result.status == "insufficient_input"
+
+    @pytest.mark.parametrize(
+        "clauses",
+        [
+            [],
+            {},
+            None,
+            ["A valid clause", 42],
+            [None],
+            [""],
+            ["  \t"],
+            ["A valid clause", "\n"],
+        ],
+    )
+    def test_empty_or_malformed_clause_input_fails_closed(self, clauses):
+        """Invalid clause containers must not mint a positive verdict (#66)."""
+        result = ClauseGuard().check_consistency(clauses)
+
+        assert result.consistent is False
+        assert result.status == "invalid_input"
+        assert "LIMITED COVERAGE" in result.message
+        assert result.verification_trace
 
     def test_permission_prohibition_conflict(self):
         """Test permission vs prohibition conflict."""
@@ -226,7 +250,7 @@ class TestClauseGuard:
         )
         assert result.consistent is False
         assert result.status == "heuristic_pass_limited"
-        assert result.conflicts == []
+        assert list(result.conflicts) == []
         assert "LIMITED COVERAGE" in result.message.upper()
 
     def test_may_review_cancellation_process_not_operative_permission(self):
@@ -240,7 +264,7 @@ class TestClauseGuard:
         )
         assert result.consistent is False
         assert result.status == "heuristic_pass_limited"
-        assert result.conflicts == []
+        assert list(result.conflicts) == []
         assert "LIMITED COVERAGE" in result.message.upper()
 
     def test_termination_conflict_detected_in_reverse_order(self):
@@ -420,7 +444,7 @@ class TestLegalGuard:
         )
 
         assert result.verified is False
-        assert result.conflicts == []
+        assert list(result.conflicts) == []
         assert result.forum == "New York"
         assert result.warnings
         assert "UNVERIFIABLE" in result.message

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Set
 from enum import Enum
 
+from qwed_legal.diagnostics import LegalDiagnosticsMixin, LegalDiagnosticStatus
 from qwed_legal.models import (
     VerificationStep,
     STEP_RULE_IDENTIFIED,
@@ -28,8 +29,8 @@ class JurisdictionType(Enum):
     HYBRID = "hybrid"
 
 
-@dataclass
-class JurisdictionResult:
+@dataclass(frozen=True)
+class JurisdictionResult(LegalDiagnosticsMixin):
     """Result of jurisdiction verification."""
 
     verified: bool
@@ -39,6 +40,58 @@ class JurisdictionResult:
     forum: Optional[str] = None
     message: str = ""
     verification_trace: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self._freeze_evidence_fields("conflicts", "warnings", "verification_trace")
+
+    def _diagnostic_status(self):
+        # Jurisdiction evidence is PARSED/INFERRED only (lookup tables and
+        # rule analysis — verified by trace inspection): it can never back
+        # a VERIFIED verdict (PR #48 review, CodeAnt Critical validated by
+        # trace). Unsupported/unanalyzable inputs are UNVERIFIABLE;
+        # deterministic conflicts are BLOCKED (PR #48 review, Greptile).
+        from qwed_legal.models import (
+            EVIDENCE_DETERMINISTIC,
+            EVIDENCE_UNSUPPORTED,
+            trace_to_dict,
+        )
+
+        if self.verified:
+            return LegalDiagnosticStatus.UNVERIFIABLE
+        trace = trace_to_dict(self.verification_trace)
+        unsupported = any(
+            step["evidence_type"] == EVIDENCE_UNSUPPORTED for step in trace
+        )
+        # A detected conflict is BLOCKED even though its evidence is
+        # INFERRED — conflicts are deterministic rejections of the claim,
+        # and requiring DETERMINISTIC evidence here would misreport a
+        # jurisdiction mismatch as UNVERIFIABLE (PR #48 review, Sentry).
+        # A conflict BLOCKS even when an unsupported-input warning is also
+        # present: the two are independent signals, and suppressing a real
+        # detected conflict because of a warning would hide it from
+        # downstream consumers (PR #48 review, Greptile-executed).
+        # BUT a conflicts entry alone is not proof of a conflict:
+        # 1. Unsupported/empty-party branches also populate `conflicts`
+        #    with placeholder entries whose only trace evidence is
+        #    EVIDENCE_UNSUPPORTED (CodeRabbit; Greptile R4-executed).
+        # 2. An UNRECOGNIZED governing law ("Atlantis") is an unsupported
+        #    lookup input, not a detected mismatch — its conflict entry
+        #    must not block (PR #48 review, Greptile P2-executed).
+        # A real conflict is one backed by actual analysis evidence
+        # (INFERRED or DETERMINISTIC) AND a recognized governing law, so
+        # unsupported-lookup traces stay UNVERIFIABLE.
+        evidence_types = {step["evidence_type"] for step in trace}
+        has_analysis = bool(
+            evidence_types & {EVIDENCE_INFERRED, EVIDENCE_DETERMINISTIC}
+        )
+        governing_law_recognized = JurisdictionGuard()._is_valid_jurisdiction(
+            JurisdictionGuard()._normalize_jurisdiction(self.governing_law or "")
+        )
+        if self.conflicts and has_analysis and governing_law_recognized:
+            return LegalDiagnosticStatus.BLOCKED
+        if EVIDENCE_DETERMINISTIC in evidence_types and not unsupported:
+            return LegalDiagnosticStatus.BLOCKED
+        return LegalDiagnosticStatus.UNVERIFIABLE
 
 
 class JurisdictionGuard:
@@ -320,6 +373,43 @@ class JurisdictionGuard:
         warnings = []
         selected_forum = forum if forum is not None else forum_selection
 
+        # Contract classification vocabularies, defined once and used by
+        # every return path below (including the empty-parties refusal, so
+        # its trace records the classification too).
+        goods_types = {
+            "sale of goods", "goods", "international sale of goods",
+            "sales of goods", "supply of goods", "purchase of goods",
+            # NOTE: "distribution of goods" deliberately absent (CodeRabbit
+            # review on PR #85). A distribution framework is not itself a
+            # sale — CISG may govern sales made under it, but the agreement
+            # alone does not establish goods subject matter. Same for bare
+            # "sale" (CISG Art. 2 exclusions).
+        }
+        non_goods_types = {
+            # NOTE: "sow"/"msa" deliberately absent (CodeRabbit review on
+            # PR #85). They describe agreement form, not subject matter —
+            # a goods sale labeled "msa" must not verify as non-goods.
+            # Subject-matter labels (services, lease, employment, ...)
+            # stay: they genuinely establish non-goods scope.
+            "services", "service", "consulting", "licence",
+            "license", "licensing", "employment", "nda", "confidentiality",
+            "lease", "loan", "construction", "settlement", "employment offer",
+        }
+
+        def _classify_contract_type(value):
+            if not isinstance(value, str) or not value.strip():
+                return "unclassified"
+            key = " ".join(
+                value.strip().lower().replace("-", " ").replace("_", " ").split()
+            )
+            if key in goods_types:
+                return "goods"
+            if key in non_goods_types:
+                return "declared_non_goods"
+            return "unclassified"
+
+        contract_class = _classify_contract_type(contract_type)
+
         # Fail-closed: jurisdiction consistency cannot be verified without party
         # information. An empty party list would otherwise produce no conflicts
         # and falsely report verified=True.
@@ -337,7 +427,11 @@ class JurisdictionGuard:
                     VerificationStep(
                         step=STEP_RULE_IDENTIFIED,
                         description="No party countries provided to assess jurisdiction.",
-                        inputs={"parties_countries": parties_countries},
+                        inputs={
+                            "parties_countries": parties_countries,
+                            "contract_type": contract_type,
+                            "contract_classification": contract_class,
+                        },
                         output="UNSUPPORTED: empty party list cannot be verified.",
                         evidence_type=EVIDENCE_UNSUPPORTED,
                     )
@@ -378,9 +472,21 @@ class JurisdictionGuard:
             )
 
         if len(party_legal_systems) > 1:
+            # The CISG suggestion is subject-matter advice: emit it only
+            # for classified goods. On unclassified contracts it would sit
+            # next to the partial-coverage warning ("CISG ... was not
+            # evaluated") as guidance in tension — one message presuming
+            # CISG is live, the other disclaiming that knowledge (Sentry
+            # review on PR #85). The systems difference itself is still
+            # recorded in all cases.
+            cisg_note = (
+                " Consider CISG applicability."
+                if contract_class == "goods"
+                else ""
+            )
             warnings.append(
                 "Cross-border contract with parties from different legal systems "
-                "(Common Law and Civil Law). Consider CISG applicability."
+                f"(Common Law and Civil Law).{cisg_note}"
             )
 
         # Check 3: Forum vs governing law mismatch
@@ -421,18 +527,26 @@ class JurisdictionGuard:
         # `parties_countries` is country-level input. Do not infer US parties from
         # US state abbreviations here because ISO country codes such as DE
         # (Germany) and IN (India) collide with Delaware/Indiana.
+        # The sale-of-goods arm fires only on a classified goods contract:
+        # the old unconditional US-foreign arm warned on declared services
+        # contracts and shadowed the partial-coverage arm below (#81 review).
+        # Anything outside BOTH vocabularies is unknown coverage, not evidence
+        # that the contract is not a sale of goods - the same rule check 2
+        # applies to unrecognized party country codes (:414-415, :426-431).
+        # (contract_class was computed once at the top so every return path,
+        # including the empty-parties refusal, records the same value.)
         party_country_set = set(parties_upper)
         cross_border_parties = len(party_country_set) > 1
-        us_party = "US" in party_country_set
-        foreign_party = any(c != "US" for c in party_country_set)
-        sale_of_goods = contract_type and contract_type.lower().strip() in {
-            "sale_of_goods",
-            "sale of goods",
-            "goods",
-        }
-        if (us_party and foreign_party) or (sale_of_goods and cross_border_parties):
+
+        if contract_class == "goods" and cross_border_parties:
             warnings.append(
                 "International sale of goods may be subject to CISG unless expressly excluded."
+            )
+        elif cross_border_parties and contract_class == "unclassified":
+            warnings.append(
+                f"Contract classification absent or unrecognized ({contract_type!r}): "
+                "CISG convention-applicability was not evaluated, so cross-border "
+                "coverage is partial for this contract."
             )
 
         # Check 5: Neutral jurisdiction suggestion
@@ -482,6 +596,8 @@ class JurisdictionGuard:
                     "governing_law": governing_law,
                     "forum": selected_forum,
                     "parties_countries": parties_countries,
+                    "contract_type": contract_type,
+                    "contract_classification": contract_class,
                 },
                 output=(
                     f"Governing law: {governing_law_upper}; "
@@ -644,6 +760,28 @@ class JurisdictionGuard:
                         description="No party countries provided to evaluate membership.",
                         inputs={"parties": parties_upper, "convention": convention},
                         output="UNSUPPORTED: empty party list cannot be verified.",
+                        evidence_type=EVIDENCE_UNSUPPORTED,
+                    )
+                ],
+            )
+
+        # Fail-closed element check (#65): a blank entry carries no party
+        # data. Without this, [""] skips the empty-list guard above (a
+        # non-empty list) and falls through to a DETERMINISTIC "does not
+        # apply" verdict over zero operands.
+        if any(not p for p in parties_upper):
+            return JurisdictionResult(
+                verified=False,
+                message=(
+                    f"❌ UNVERIFIABLE: Cannot determine {convention} applicability "
+                    "with blank party entries."
+                ),
+                verification_trace=[
+                    VerificationStep(
+                        step=STEP_RULE_IDENTIFIED,
+                        description="Blank party country entries provided.",
+                        inputs={"parties": parties_upper, "convention": convention},
+                        output="UNSUPPORTED: blank entries carry no party data.",
                         evidence_type=EVIDENCE_UNSUPPORTED,
                     )
                 ],

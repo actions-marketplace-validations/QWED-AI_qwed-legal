@@ -239,3 +239,162 @@ class TestGenerateProvenance:
         }
         result = guard.verify_provenance(content, prov)
         assert result["verified"] is True
+
+
+class TestSelfDeclarationHonesty:
+    """Issue #42: ProvenanceGuard is fully self-attested — every field
+    (including human_reviewed and reviewer_id) is caller-supplied. The
+    result must say so instead of implying external assurance."""
+
+    def setup_method(self):
+        self.guard = ProvenanceGuard()
+        self.content = "Sample AI-generated legal memo."
+        record = self.guard.generate_provenance(self.content, "gpt-x")
+        self.valid_provenance = {
+            "content_hash": record.content_hash,
+            "model_id": "gpt-x",
+            "generation_timestamp": record.generation_timestamp,
+        }
+
+    def test_result_carries_self_declared_assurance(self):
+        result = self.guard.verify_provenance(self.content, self.valid_provenance)
+        assert result["verified"] is True
+        assert result["assurance"] == "SELF_DECLARED"
+
+    def test_attacker_dict_passes_but_is_labeled_self_declared(self):
+        """The audit repro: fake reviewer passes all checks — the result
+        must still disclose that nothing was externally verified."""
+        attacker = dict(self.valid_provenance)
+        attacker["human_reviewed"] = True
+        attacker["reviewer_id"] = "fake-reviewer"
+        result = ProvenanceGuard(require_human_review=True).verify_provenance(
+            self.content, attacker
+        )
+        assert result["verified"] is True
+        assert result["assurance"] == "SELF_DECLARED"
+        assert "human_review_declared" in result["checks_passed"]
+
+    def test_human_review_check_name_is_declared(self):
+        """The check name must not imply the review was verified."""
+        result = ProvenanceGuard(require_human_review=True).verify_provenance(
+            self.content, self.valid_provenance
+        )
+        assert result["verified"] is False
+        assert "human_review_declared" in result["checks_failed"]
+        assert result["risk"] == "UNREVIEWED_CONTENT"
+
+    def test_legacy_human_review_token_still_emitted(self):
+        """Deprecation window: callers inspecting the legacy token keep
+        working (PR #45 review, Greptile P1)."""
+        result = ProvenanceGuard(require_human_review=True).verify_provenance(
+            self.content, self.valid_provenance
+        )
+        assert "human_review" in result["checks_failed"]
+        assert "human_review_declared" in result["checks_failed"]
+        passing = dict(self.valid_provenance)
+        passing["human_reviewed"] = True
+        passing["reviewer_id"] = "r1"
+        ok = ProvenanceGuard(require_human_review=True).verify_provenance(
+            self.content, passing
+        )
+        assert "human_review" in ok["checks_passed"]
+        assert "human_review_declared" in ok["checks_passed"]
+
+    def test_truthy_non_boolean_human_reviewed_rejected(self):
+        """human_reviewed="false" (truthy string) must NOT pass the
+        review requirement — strict boolean check (PR #45 review)."""
+        attacker = dict(self.valid_provenance)
+        attacker["human_reviewed"] = "false"
+        result = ProvenanceGuard(require_human_review=True).verify_provenance(
+            self.content, attacker
+        )
+        assert result["verified"] is False
+        assert result["risk"] == "UNREVIEWED_CONTENT"
+
+
+# ── Falsy metadata gate (#62) ────────────────────────────────────
+
+class TestFalsyMetadataFailsClosed:
+    """Issue #62: str() coercion counted None/0/False/[] as present
+    ("None"/"0"/"False"/"[]"), so the metadata gate passed them while
+    every content check silently skipped — verified=True with zero
+    integrity properties evaluated."""
+
+    @pytest.mark.parametrize("field", ["content_hash", "model_id", "generation_timestamp"])
+    @pytest.mark.parametrize("value", [None, 0, False, []])
+    def test_falsy_metadata_value_fails_gate(self, guard, field, value):
+        prov = _make_provenance(**{field: value})
+        result = guard.verify_provenance(SAMPLE_CONTENT, prov)
+        assert result["verified"] is False
+        assert "metadata_completeness" in result["checks_failed"]
+        assert result["risk"] == "INCOMPLETE_PROVENANCE"
+
+    def test_three_nulls_bypass_closed(self, guard):
+        """The easiest bypass in the file: three JSON nulls."""
+        result = guard.verify_provenance(
+            SAMPLE_CONTENT,
+            {"content_hash": None, "model_id": None, "generation_timestamp": None},
+        )
+        assert result["verified"] is False
+        assert "metadata_completeness" in result["checks_failed"]
+        diagnostic = guard.to_diagnostic(result)
+        assert diagnostic.proof_ref is None
+
+    def test_skipped_checks_recorded_explicitly(self, guard):
+        """Skipped checks must be recorded, never silent — and under
+        skip-specific tokens so risk stays INCOMPLETE_PROVENANCE
+        (not CONTENT_TAMPERED / UNAUTHORIZED_MODEL)."""
+        result = guard.verify_provenance(
+            SAMPLE_CONTENT,
+            {"content_hash": None, "model_id": None, "generation_timestamp": None},
+        )
+        assert "hash_integrity_skipped" in result["checks_failed"]
+        assert "timestamp_valid_skipped" in result["checks_failed"]
+        assert "hash_integrity" not in result["checks_failed"]
+        assert result["risk"] == "INCOMPLETE_PROVENANCE"
+
+    def test_model_skip_recorded_when_allowlisted(self):
+        scoped = ProvenanceGuard(allowed_models=["claude-4.5-sonnet"])
+        prov = _make_provenance(model_id=None)
+        result = scoped.verify_provenance(SAMPLE_CONTENT, prov)
+        assert result["verified"] is False
+        assert "model_allowed_skipped" in result["checks_failed"]
+        assert "model_allowed" not in result["checks_failed"]
+        assert result["risk"] == "INCOMPLETE_PROVENANCE"
+
+    @pytest.mark.parametrize("value", [1, " "])
+    def test_truthy_invalid_hash_skips_not_tampers(self, guard, value):
+        """A truthy-but-invalid hash (int, whitespace) must skip hash
+        evaluation, not record a tamper finding: CONTENT_TAMPERED/BLOCKED
+        would assert tampering on a value never compared."""
+        prov = _make_provenance(content_hash=value)
+        result = guard.verify_provenance(SAMPLE_CONTENT, prov)
+        assert result["verified"] is False
+        assert "hash_integrity_skipped" in result["checks_failed"]
+        assert "hash_integrity" not in result["checks_failed"]
+        assert result["risk"] == "INCOMPLETE_PROVENANCE"
+        assert guard.to_diagnostic(result).proof_ref is None
+
+    @pytest.mark.parametrize("value", [1, " "])
+    def test_truthy_invalid_model_id_skips_allowlist(self, value):
+        """Same shape on the allowlist path: an unparseable model id is
+        incomplete provenance, not an unauthorized model."""
+        scoped = ProvenanceGuard(allowed_models=["claude-4.5-sonnet"])
+        prov = _make_provenance(model_id=value)
+        result = scoped.verify_provenance(SAMPLE_CONTENT, prov)
+        assert result["verified"] is False
+        assert "model_allowed_skipped" in result["checks_failed"]
+        assert "model_allowed" not in result["checks_failed"]
+        assert result["risk"] == "INCOMPLETE_PROVENANCE"
+
+    @pytest.mark.parametrize("value", [1, " "])
+    def test_truthy_invalid_timestamp_skips_not_fails(self, guard, value):
+        """Same predicate as the sibling checks (Sentry review): a
+        truthy-but-invalid timestamp must skip, not record a
+        timestamp_valid failure against a value never parsed."""
+        prov = _make_provenance(generation_timestamp=value)
+        result = guard.verify_provenance(SAMPLE_CONTENT, prov)
+        assert result["verified"] is False
+        assert "timestamp_valid_skipped" in result["checks_failed"]
+        assert "timestamp_valid" not in result["checks_failed"]
+        assert result["risk"] == "INCOMPLETE_PROVENANCE"

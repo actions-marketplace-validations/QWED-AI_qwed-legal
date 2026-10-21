@@ -26,6 +26,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from qwed_legal.diagnostics import LegalDiagnosticsMixin, LegalDiagnosticStatus
 from qwed_legal.models import (
     VerificationStep,
     STEP_RULE_IDENTIFIED,
@@ -54,8 +55,8 @@ STATUS_UNVERIFIABLE_AUTHORITY = "unverifiable_authority"
 _V_DOT_RE = re.compile(r"\sv\.\s", re.IGNORECASE)
 
 
-@dataclass
-class CitationResult:
+@dataclass(frozen=True)
+class CitationResult(LegalDiagnosticsMixin):
     """
     Result of a citation format check.
 
@@ -85,6 +86,19 @@ class CitationResult:
     message: str = ""
     risk: Optional[str] = None
     verification_trace: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self._freeze_evidence_fields(
+            "parsed_components", "issues", "verification_trace"
+        )
+
+    def _diagnostic_status(self):
+        # Citation authority is never verifiable (verified is always False):
+        # a format-invalid cite is a deterministic rejection (BLOCKED), a
+        # format-valid cite is UNVERIFIABLE_AUTHORITY (non-authoritative).
+        if self.format_valid:
+            return LegalDiagnosticStatus.UNVERIFIABLE
+        return LegalDiagnosticStatus.BLOCKED
 
     # ── Backward-compatibility properties ─────────────────────────────────────
     @property
@@ -148,15 +162,16 @@ class CitationGuard:
     # do not mandate a party-name prefix.
     CASE_PATTERNS: Dict[str, str] = {
         # U.S. Supreme Court: "Brown v. Board, 347 U.S. 483"
-        # Case name enforced by requiring .+ v. . prefix before the volume/reporter
+        # Case-name prefix is enforced positionally after the match via _V_DOT_RE
+        # (:239-254); it must NOT appear as an optional (?:.+\sv\.\s...)? regex
+        # group, because nested unbounded quantifiers over the ambiguous `.`
+        # character class cause cubic backtracking on digit-free input (#79).
         "US_SCOTUS": (
-            r"(?i)(?:.+\sv\.\s\S.+?\s)?"
-            r"(?P<volume>\d{1,4})\s+(?P<reporter>U\.?S\.?)\s+(?P<page>\d{1,4})"
+            r"(?i)(?P<volume>\d{1,4})\s+(?P<reporter>U\.?S\.?)\s+(?P<page>\d{1,4})"
         ),
         # Federal Reporter: "Smith v. Jones, 123 F.3d 456"
         "US_FED": (
-            r"(?i)(?:.+\sv\.\s\S.+?\s)?"
-            r"(?P<volume>\d{1,4})\s+(?P<reporter>F\.(?:2d|3d)?)\s+(?P<page>\d{1,4})"
+            r"(?i)(?P<volume>\d{1,4})\s+(?P<reporter>F\.(?:2d|3d)?)\s+(?P<page>\d{1,4})"
         ),
         # UK Neutral: "[2020] UKSC 5" — no party names required
         "UK_NEUTRAL": (
@@ -172,7 +187,13 @@ class CitationGuard:
 
     # Known statute citation patterns
     STATUTE_PATTERNS: Dict[str, str] = {
-        "US_CODE": r"(?P<title>\d{1,3})\s+U\.?S\.?C\.?\s+§+\s*(?P<section>[\d\w]+)",
+        # Section symbol optional (real drafting omits it, issue #41), but
+        # the section identifier must START with a digit — "12 U.S.C.
+        # provides that..." is prose, not a citation (PR #47 review,
+        # Sentry) — and U.S.C. requires its separating whitespace, so a
+        # bare "12 U.S.C.§..." form is rejected. Literal '+' separators
+        # are not citation syntax either.
+        "US_CODE": r"(?P<title>\d{1,3})\s+U\.?S\.?C\.?\s+(?:§+\s*)?(?P<section>\d[\w]*)",
     }
 
     def __init__(self) -> None:
@@ -221,8 +242,6 @@ class CitationGuard:
                 # "v." must exist AND appear before the volume number.
                 # Use match.start("volume") — the volume group is always the first
                 # numeric capture and is the true start of the reporter section.
-                # match.start() alone would be 0 because the pattern has an optional
-                # case-name prefix group, making match.start() unreliable here.
                 volume_start = (
                     match.start("volume")
                     if "volume" in match.groupdict()
